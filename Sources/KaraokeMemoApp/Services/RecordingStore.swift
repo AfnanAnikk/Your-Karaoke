@@ -2,7 +2,7 @@ import AVFoundation
 import Foundation
 import KaraokeDSP
 
-final class RecordingStore {
+final class RecordingStore: @unchecked Sendable {
     let baseDirectory: URL
     let recordingsDirectory: URL
     let backingTracksDirectory: URL

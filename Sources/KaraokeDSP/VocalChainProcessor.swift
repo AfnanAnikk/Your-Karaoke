@@ -29,16 +29,6 @@ public enum KaraokeReverbPreset: String, CaseIterable, Codable, Identifiable, Se
         case .concertStage: return 36
         }
     }
-
-    public var shortDescription: String {
-        switch self {
-        case .off: return "Dry studio voice"
-        case .subtleRoom: return "Natural intimate space"
-        case .karaokeHall: return "Classic smooth karaoke glow"
-        case .warmPlate: return "Silky pop vocal shimmer"
-        case .concertStage: return "Big airy arena tail"
-        }
-    }
 }
 
 public struct VocalFXSettings: Sendable, Codable, Equatable {

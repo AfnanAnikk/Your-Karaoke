@@ -124,7 +124,6 @@ struct SidebarView: View {
             .frame(height: 126)
         }
         .background(Color(nsColor: .init(calibratedWhite: 0.115, alpha: 1.0)))
-        .navigationSplitViewColumnWidth(min: 225, ideal: 268, max: 320)
     }
 
     @ViewBuilder

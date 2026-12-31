@@ -5,43 +5,59 @@ struct RecordingStageView: View {
     @Binding var showTools: Bool
 
     var body: some View {
-        VStack(spacing: 0) {
-
+        GeometryReader { stageGeo in
+            let isCompact = stageGeo.size.width < 820
+            VStack(spacing: 0) {
             ZStack {
                 if controller.isRecording {
-                    ZoomedWaveformView(
-                        levels: controller.liveLevels,
-                        duration: max(1, controller.recordingElapsed),
-                        currentTime: controller.recordingElapsed,
-                        isLive: true,
-                        isPaused: controller.isRecordingPaused,
-                        gateOpen: controller.liveGateOpen
-                    )
+                    TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: controller.isRecordingPaused)) { _ in
+                        let elapsed = controller.liveRecordingElapsed()
+                        let displayTime = controller.pausedScrubTime ?? elapsed
+                        let centerBar = Int((displayTime * controller.liveBarsPerSecond).rounded())
+                        let halfBars = Int((6.0 * controller.liveBarsPerSecond).rounded())
+                        let startIdx = max(0, centerBar - halfBars)
+                        let endIdx = max(startIdx, centerBar + halfBars)
+                        let totalBars = controller.liveLevelsCount()
+                        let slice: [Float] = totalBars > 0 && startIdx < totalBars
+                            ? controller.liveLevelsSlice(range: startIdx...min(totalBars - 1, endIdx))
+                            : []
+                        ZoomedWaveformView(
+                            levels: slice,
+                            sliceStartIndex: startIdx,
+                            maxAmplitude: 1.0,
+                            duration: elapsed,
+                            currentTime: displayTime,
+                            isLive: true,
+                            isPaused: controller.isRecordingPaused,
+                            fixedBarsPerSecond: controller.liveBarsPerSecond,
+                            onSeek: { sec in
+                                controller.scrubPausedRecording(to: sec)
+                            }
+                        )
+                    }
                 } else if let rec = controller.selectedRecording {
-                    ZoomedWaveformView(
-                        levels: rec.waveform.isEmpty ? Array(repeating: 0.04, count: 120) : rec.waveform,
-                        duration: max(0.01, controller.playbackDuration),
-                        currentTime: controller.playbackTime,
-                        isLive: false,
-                        isPaused: false,
-                        gateOpen: true,
-                        onSeek: { sec in
-                            controller.seek(to: sec)
-                        }
-                    )
+                    let _ = controller.playbackSeekTick
+                    TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !controller.isPlaying)) { _ in
+                        let t = controller.currentPlaybackTime()
+                        ZoomedWaveformView(
+                            levels: rec.waveform.isEmpty ? Array(repeating: 0.04, count: 120) : rec.waveform,
+                            sliceStartIndex: 0,
+                            maxAmplitude: controller.selectedWaveformPeak,
+                            duration: max(0.01, controller.playbackDuration),
+                            currentTime: t,
+                            isLive: false,
+                            isPaused: false,
+                            onSeek: { sec in
+                                controller.seek(to: sec)
+                            }
+                        )
+                    }
                 } else {
                     ZStack {
                         Color(nsColor: .init(calibratedWhite: 0.20, alpha: 1.0))
-                        VStack(spacing: 8) {
-                            Image(systemName: "waveform")
-                                .font(.system(size: 38, weight: .ultraLight))
-                                .foregroundStyle(.white.opacity(0.4))
-                            Text(controller.activeBackingTrack != nil
-                                 ? "Hit the red button to sing with \"\(controller.activeBackingTrack!.title)\""
-                                 : "Hit the red button at the bottom left to record")
-                                .font(.callout)
-                                .foregroundStyle(.white.opacity(0.55))
-                        }
+                        Image(systemName: "waveform")
+                            .font(.system(size: 40, weight: .ultraLight))
+                            .foregroundStyle(.white.opacity(0.28))
                     }
                 }
 
@@ -59,147 +75,190 @@ struct RecordingStageView: View {
                     .shadow(color: .black.opacity(0.25), radius: 14, y: 6)
                 }
             }
-            .frame(minHeight: 140, maxHeight: .infinity)
+            .frame(minHeight: 150, maxHeight: .infinity)
 
-            VStack(spacing: 10) {
-                if let rec = controller.selectedRecording, !controller.isRecording {
-                    OverviewMinimapView(
-                        levels: rec.waveform.isEmpty ? Array(repeating: 0.04, count: 120) : rec.waveform,
-                        duration: max(0.01, controller.playbackDuration),
-                        currentTime: controller.playbackTime,
-                        onSeek: { sec in
-                            controller.seek(to: sec)
-                        }
-                    )
+            VStack(spacing: 12) {
+                if controller.isRecording {
+                    TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: controller.isRecordingPaused)) { _ in
+                        let elapsed = controller.liveRecordingElapsed()
+                        let displayTime = controller.pausedScrubTime ?? elapsed
+                        OverviewMinimapView(
+                            levels: controller.liveMinimapLevels(targetCount: 320),
+                            maxAmplitude: 1.0,
+                            duration: elapsed,
+                            currentTime: displayTime,
+                            isLive: true,
+                            isPaused: controller.isRecordingPaused,
+                            onSeek: { sec in
+                                controller.scrubPausedRecording(to: sec)
+                            }
+                        )
+                    }
+                    .padding(.horizontal, 26)
+                    .padding(.top, 14)
+                } else if let rec = controller.selectedRecording {
+                    let _ = controller.playbackSeekTick
+                    TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !controller.isPlaying)) { _ in
+                        OverviewMinimapView(
+                            levels: rec.waveform.isEmpty ? Array(repeating: 0.04, count: 120) : rec.waveform,
+                            maxAmplitude: controller.selectedWaveformPeak,
+                            duration: max(0.01, controller.playbackDuration),
+                            currentTime: controller.currentPlaybackTime(),
+                            isLive: false,
+                            onSeek: { sec in
+                                controller.seek(to: sec)
+                            }
+                        )
+                    }
                     .padding(.horizontal, 26)
                     .padding(.top, 12)
                 } else {
                     Spacer().frame(height: 8)
                 }
 
-                statusStrip
-
-                Text(RecordingItem.formatTimecodeHundredths(
-                    controller.isRecording ? controller.recordingElapsed : controller.playbackTime
-                ))
-                .font(.system(size: 28, weight: .semibold, design: .rounded).monospacedDigit())
-                .foregroundStyle(controller.isRecording ? Color(red: 1.0, green: 0.29, blue: 0.25) : .white)
-
-                HStack(spacing: 32) {
-                    Button {
-                        controller.skip(by: -15)
-                    } label: {
-                        Image(systemName: "gobackward.15")
-                            .font(.system(size: 19, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.88))
+                if !controller.isRecording,
+                   let rec = controller.selectedRecording,
+                   let stats = rec.echoStats,
+                   stats.wasApplied {
+                    HStack(spacing: 6) {
+                        Image(systemName: "waveform.badge.minus")
+                            .foregroundStyle(.green)
+                        Text(String(format: "Echo -%.1f dB · %.0f ms", stats.totalERLEdB, stats.alignment.delayMs))
                     }
-                    .buttonStyle(.plain)
-                    .disabled(controller.isRecording || controller.selectedRecording == nil || controller.isProcessing)
-
-                    Button {
-                        if controller.isRecording {
-                            controller.togglePauseRecording()
-                        } else {
-                            controller.togglePlayback()
-                        }
-                    } label: {
-                        Image(systemName: controller.isRecording
-                              ? (controller.isRecordingPaused ? "play.fill" : "pause.fill")
-                              : (controller.isPlaying ? "pause.fill" : "play.fill"))
-                            .font(.system(size: 24, weight: .bold))
-                            .foregroundStyle(.white)
-                            .frame(width: 38, height: 30)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!controller.isRecording && (controller.selectedRecording == nil || controller.isProcessing))
-                    .keyboardShortcut(.space, modifiers: [])
-
-                    Button {
-                        controller.skip(by: 15)
-                    } label: {
-                        Image(systemName: "goforward.15")
-                            .font(.system(size: 19, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.88))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(controller.isRecording || controller.selectedRecording == nil || controller.isProcessing)
+                    .font(.caption2.weight(.medium).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 2)
+                    .background(Color.green.opacity(0.12), in: Capsule())
                 }
 
-                if let rec = controller.selectedRecording, rec.backingTrackID != nil, !controller.isRecording {
-                    Picker("Listening Mode", selection: Binding(
-                        get: { controller.listeningMode },
-                        set: { controller.setListeningMode($0) }
-                    )) {
-                        ForEach(ListeningMode.allCases) { mode in
-                            Text(mode.rawValue).tag(mode)
-                        }
+                if controller.isRecording {
+                    TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: controller.isRecordingPaused)) { _ in
+                        let t = controller.pausedScrubTime ?? controller.liveRecordingElapsed()
+                        Text(RecordingItem.formatTimecodeHundredths(t))
+                            .font(.system(size: 29, weight: .semibold, design: .rounded).monospacedDigit())
+                            .foregroundStyle(.white)
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .frame(maxWidth: 300)
+                } else {
+                    let _ = controller.playbackSeekTick
+                    TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !controller.isPlaying)) { _ in
+                        Text(RecordingItem.formatTimecodeHundredths(controller.currentPlaybackTime()))
+                            .font(.system(size: 29, weight: .semibold, design: .rounded).monospacedDigit())
+                            .foregroundStyle(.white)
+                    }
+                }
+
+                if controller.isRecording {
+                    HStack {
+                        Button {
+                            controller.togglePauseRecording()
+                        } label: {
+                            ZStack {
+                                Capsule()
+                                    .fill(Color.white.opacity(0.001))
+                                Capsule()
+                                    .strokeBorder(Color.white.opacity(0.75), lineWidth: 1.5)
+                                Image(systemName: controller.isRecordingPaused ? "play.fill" : "pause.fill")
+                                    .font(.system(size: 16, weight: .bold))
+                                    .foregroundStyle(Color(red: 1.0, green: 0.32, blue: 0.27))
+                            }
+                            .frame(width: 96, height: 36)
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Spacer()
+
+                        HStack(spacing: 28) {
+                            Image(systemName: "gobackward.15")
+                                .font(.system(size: 18, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.28))
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 22, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.28))
+                            Image(systemName: "goforward.15")
+                                .font(.system(size: 18, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.28))
+                        }
+
+                        Spacer()
+
+                        Button {
+                            controller.stopRecording()
+                        } label: {
+                            Text("Done")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 96, height: 36)
+                                .background(Color(nsColor: .init(calibratedWhite: 0.24, alpha: 1.0)), in: Capsule())
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 40)
+                    .padding(.top, 4)
+                    .padding(.bottom, 10)
+                } else {
+                    HStack(spacing: 32) {
+                        Button {
+                            controller.skip(by: -15)
+                        } label: {
+                            Image(systemName: "gobackward.15")
+                                .font(.system(size: 19, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.88))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(controller.selectedRecording == nil || controller.isProcessing)
+
+                        Button {
+                            controller.togglePlayback()
+                        } label: {
+                            Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
+                                .font(.system(size: 24, weight: .bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 38, height: 30)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(controller.selectedRecording == nil || controller.isProcessing)
+                        .keyboardShortcut(.space, modifiers: [])
+
+                        Button {
+                            controller.skip(by: 15)
+                        } label: {
+                            Image(systemName: "goforward.15")
+                                .font(.system(size: 19, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.88))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(controller.selectedRecording == nil || controller.isProcessing)
+                    }
+
+                    if let rec = controller.selectedRecording, rec.backingTrackID != nil {
+                        Picker("Listening Mode", selection: Binding(
+                            get: { controller.listeningMode },
+                            set: { controller.setListeningMode($0) }
+                        )) {
+                            ForEach(ListeningMode.allCases) { mode in
+                                Text(mode.rawValue).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(maxWidth: 300)
+                    }
                 }
             }
-            .padding(.bottom, showTools ? 12 : 18)
+            .padding(.bottom, controller.isRecording ? 14 : (showTools ? 12 : 18))
 
-            if showTools {
+            if showTools && !controller.isRecording {
                 Divider().opacity(0.45)
-                ViewThatFits(in: .vertical) {
-                    ControlsBarView(controller: controller)
-                        .frame(minHeight: 126, alignment: .center)
-                    ScrollView {
-                        ControlsBarView(controller: controller)
-                    }
-                    .frame(minHeight: 126, maxHeight: 240)
-                }
-                .background(Color(nsColor: .init(calibratedWhite: 0.135, alpha: 1.0)))
+                ControlsBarView(controller: controller, isCompact: isCompact)
+                    .frame(height: isCompact ? 228 : 126)
+                    .background(Color(nsColor: .init(calibratedWhite: 0.135, alpha: 1.0)))
+                    .transition(.opacity)
+            }
             }
         }
         .background(Color(nsColor: .init(calibratedWhite: 0.115, alpha: 1.0)))
-    }
-
-    @ViewBuilder
-    private var statusStrip: some View {
-        if controller.isRecording {
-            HStack(spacing: 12) {
-                Text(controller.liveBackingActive
-                     ? "Playing \"\(controller.activeBackingTrack?.title ?? "")\" · Auto Echo Cancel"
-                     : "Recording Voice Memo")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                Toggle(isOn: Binding(
-                    get: { controller.settings.liveMonitorEnabled },
-                    set: {
-                        controller.settings.liveMonitorEnabled = $0
-                        controller.applySettingsChange()
-                    }
-                )) {
-                    Label("Monitor", systemImage: "headphones")
-                        .font(.caption2)
-                }
-                .toggleStyle(.checkbox)
-                .controlSize(.mini)
-            }
-        } else if let rec = controller.selectedRecording, let stats = rec.echoStats, stats.wasApplied {
-            HStack(spacing: 6) {
-                Image(systemName: "checkmark.seal.fill")
-                    .foregroundStyle(.green)
-                Text(String(
-                    format: "Echo Cancelled %.1f dB · Delay %.0f ms%@",
-                    stats.totalERLEdB,
-                    stats.alignment.delayMs,
-                    abs(stats.alignment.driftPPM) >= 2.0 ? String(format: " · Drift %+.0f ppm", stats.alignment.driftPPM) : ""
-                ))
-            }
-            .font(.caption2.weight(.medium))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 3)
-            .background(Color.green.opacity(0.14), in: Capsule())
-        } else if let msg = controller.statusMessage {
-            Text(msg)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-        }
     }
 }

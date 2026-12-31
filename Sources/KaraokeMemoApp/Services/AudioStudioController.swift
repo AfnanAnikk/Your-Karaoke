@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import AppKit
 import Combine
@@ -48,38 +49,144 @@ private final class RecordingTapState: @unchecked Sendable {
     private let lock = NSLock()
     private var _isRecording = false
     private var _isPaused = false
-    private var _gateEnabled = true
-    private var _gateThresholdDB: Float = -42.0
-    private var _lastUIUpdate: CFAbsoluteTime = 0
+    private var _capturedFrames: Int64 = 0
+    private var _lastFrameHostTime: CFAbsoluteTime = 0
+    private var _sampleRate: Double = AudioBufferUtils.defaultSampleRate
+    private var _framesPerBar: Int = 1470
+    private var _framesInCurrentBar: Int = 0
+    private var _barPeak: Float = 0
+    private var _levels: [Float] = []
+
+    func configure(sampleRate: Double, barsPerSecond: Double = 30.0) {
+        lock.lock()
+        _sampleRate = max(1.0, sampleRate)
+        _framesPerBar = max(1, Int((sampleRate / barsPerSecond).rounded()))
+        _framesInCurrentBar = 0
+        _barPeak = 0
+        _capturedFrames = 0
+        _lastFrameHostTime = CFAbsoluteTimeGetCurrent()
+        _levels.removeAll(keepingCapacity: true)
+        _levels.reserveCapacity(9000)
+        lock.unlock()
+    }
 
     func setRecording(_ active: Bool, paused: Bool) {
         lock.lock()
         _isRecording = active
         _isPaused = paused
+        _lastFrameHostTime = CFAbsoluteTimeGetCurrent()
         lock.unlock()
     }
 
-    func updateGate(enabled: Bool, thresholdDB: Float) {
+    func snapshot() -> (isRecording: Bool, isPaused: Bool) {
         lock.lock()
-        _gateEnabled = enabled
-        _gateThresholdDB = thresholdDB
-        lock.unlock()
-    }
-
-    func snapshot() -> (isRecording: Bool, isPaused: Bool, gateEnabled: Bool, gateThresholdDB: Float) {
-        lock.lock()
-        let res = (_isRecording, _isPaused, _gateEnabled, _gateThresholdDB)
+        let res = (_isRecording, _isPaused)
         lock.unlock()
         return res
     }
 
-    func shouldSendUIUpdate(minInterval: Double = 0.04) -> Bool {
-        let now = CFAbsoluteTimeGetCurrent()
+    func pushSamples(_ samples: UnsafePointer<Float>, frameCount: Int) {
         lock.lock()
-        let ok = (now - _lastUIUpdate) >= minInterval
-        if ok { _lastUIUpdate = now }
+        guard _isRecording && !_isPaused else {
+            lock.unlock()
+            return
+        }
+        var offset = 0
+        while offset < frameCount {
+            let remaining = frameCount - offset
+            let needed = _framesPerBar - _framesInCurrentBar
+            let chunk = min(remaining, needed)
+            var slicePeak: Float = 0
+            vDSP_maxmgv(samples + offset, 1, &slicePeak, vDSP_Length(chunk))
+            if slicePeak > _barPeak { _barPeak = slicePeak }
+            _framesInCurrentBar += chunk
+            _capturedFrames += Int64(chunk)
+            offset += chunk
+            if _framesInCurrentBar >= _framesPerBar {
+                let db = AudioBufferUtils.linearToDB(_barPeak, floorDB: -54.0)
+                let norm = max(0.0, min(1.0, (db + 54.0) / 51.0))
+                let shaped = norm < 0.08 ? 0.0 : powf(norm, 1.35)
+                _levels.append(shaped)
+                _barPeak = 0
+                _framesInCurrentBar = 0
+            }
+        }
+        _lastFrameHostTime = CFAbsoluteTimeGetCurrent()
         lock.unlock()
-        return ok
+    }
+
+    func currentFrames() -> Int64 {
+        lock.lock()
+        let tf = _capturedFrames
+        lock.unlock()
+        return tf
+    }
+
+    func interpolatedElapsed() -> Double {
+        lock.lock()
+        let base = Double(_capturedFrames) / _sampleRate
+        if _isRecording && !_isPaused {
+            let dt = min(0.06, max(0.0, CFAbsoluteTimeGetCurrent() - _lastFrameHostTime))
+            lock.unlock()
+            return base + dt
+        }
+        lock.unlock()
+        return base
+    }
+
+    func levelsSnapshot() -> [Float] {
+        lock.lock()
+        let copy = _levels
+        lock.unlock()
+        return copy
+    }
+
+    func levelsCount() -> Int {
+        lock.lock()
+        let c = _levels.count
+        lock.unlock()
+        return c
+    }
+
+    func readLevelsSlice(range: ClosedRange<Int>) -> [Float] {
+        lock.lock()
+        guard !_levels.isEmpty else {
+            lock.unlock()
+            return []
+        }
+        let lo = max(0, min(_levels.count - 1, range.lowerBound))
+        let hi = max(lo, min(_levels.count - 1, range.upperBound))
+        let slice = Array(_levels[lo...hi])
+        lock.unlock()
+        return slice
+    }
+
+    func readMinimapLevels(targetCount: Int) -> [Float] {
+        lock.lock()
+        let total = _levels.count
+        guard total > 0, targetCount > 0 else {
+            lock.unlock()
+            return []
+        }
+        if total <= targetCount {
+            let copy = _levels
+            lock.unlock()
+            return copy
+        }
+        var out = [Float](repeating: 0, count: targetCount)
+        let step = Double(total) / Double(targetCount)
+        for i in 0..<targetCount {
+            let s = Int(Double(i) * step)
+            let e = min(total, max(s + 1, Int(Double(i + 1) * step)))
+            var peak: Float = 0
+            for j in s..<e {
+                let v = _levels[j]
+                if v > peak { peak = v }
+            }
+            out[i] = peak
+        }
+        lock.unlock()
+        return out
     }
 }
 
@@ -90,7 +197,6 @@ struct AudioInputDevice: Identifiable, Equatable {
 
 @MainActor
 final class AudioStudioController: ObservableObject {
-
     @Published var recordings: [RecordingItem] = []
     @Published var backingTracks: [BackingTrackInfo] = []
     @Published var selectedRecordingID: UUID?
@@ -101,22 +207,25 @@ final class AudioStudioController: ObservableObject {
 
     @Published var isRecording = false
     @Published var isRecordingPaused = false
-    @Published var recordingElapsed: Double = 0
-    @Published var liveLevels: [Float] = Array(repeating: 0, count: 80)
-    @Published var liveInputLevelDB: Float = -60
-    @Published var liveGateOpen = false
+    @Published var pausedScrubTime: Double? = nil
+    @Published var activeRecordingTitle: String = "New Take"
     @Published var liveBackingActive = false
+    let liveBarsPerSecond: Double = 30.0
 
     @Published var isPreviewingBacking = false
 
     @Published var isPlaying = false
-    @Published var playbackTime: Double = 0
     @Published var playbackDuration: Double = 0
+    @Published var playbackSeekTick: Int = 0
+    @Published var selectedWaveformPeak: Float = 1.0
+
+    private var _playbackOffsetSeconds: Double = 0
+    private var _playbackHostTime: CFAbsoluteTime = 0
+    private var pbEndTimer: Timer?
 
     @Published var isProcessing = false
     @Published var processingProgress: Double = 0
     @Published var processingMessage: String = ""
-    @Published var statusMessage: String?
     @Published var errorMessage: String?
     @Published var availableInputs: [AudioInputDevice] = []
     @Published var selectedInputID: AudioDeviceID?
@@ -135,12 +244,13 @@ final class AudioStudioController: ObservableObject {
     private var pbReverb: AVAudioUnitReverb?
     private var pbVocalMixer: AVAudioMixerNode?
     private var pbBackingMixer: AVAudioMixerNode?
-    private var pbVocalBuffer: AVAudioPCMBuffer?
-    private var pbBackingBuffer: AVAudioPCMBuffer?
-    private var pbRawBuffer: AVAudioPCMBuffer?
-    private var pbStartOffsetSeconds: Double = 0
-    private var pbStartHostTime: Date = Date()
-    private var pbTimer: Timer?
+    private var pbScheduleGeneration: Int = 0
+
+    private var cachedRecID: UUID?
+    private var cachedMode: ListeningMode?
+    private var cachedVocalMono: [Float]?
+    private var cachedBackingChannels: [[Float]]?
+    private var cachedSampleRate: Double = AudioBufferUtils.defaultSampleRate
 
     private var monEQ: AVAudioUnitEQ?
     private var monCompressor: AVAudioUnitEffect?
@@ -150,14 +260,37 @@ final class AudioStudioController: ObservableObject {
     private var currentTakeID: UUID?
     private var currentRawMicFile: AVAudioFile?
     private var currentRefFile: AVAudioFile?
-    private var currentTakeFrames: Int64 = 0
+    private var recBackingPlayer: AVAudioPlayerNode?
     private var currentTakeSampleRate: Double = AudioBufferUtils.defaultSampleRate
     private let refQueue = SampleReferenceQueue()
     private let tapState = RecordingTapState()
-    private let liveGate = RealtimeNoiseGate()
-    private var recTimer: Timer?
-    private var recStartDate: Date?
-    private var recAccumulated: Double = 0
+
+    func liveRecordingElapsed() -> Double {
+        tapState.interpolatedElapsed()
+    }
+
+    func liveLevelsSlice(range: ClosedRange<Int>) -> [Float] {
+        tapState.readLevelsSlice(range: range)
+    }
+
+    func liveLevelsCount() -> Int {
+        tapState.levelsCount()
+    }
+
+    func liveMinimapLevels(targetCount: Int) -> [Float] {
+        tapState.readMinimapLevels(targetCount: targetCount)
+    }
+
+    func currentPlaybackTime() -> Double {
+        if isPlaying {
+            let t = _playbackOffsetSeconds + max(0, CFAbsoluteTimeGetCurrent() - _playbackHostTime)
+            return min(playbackDuration, t)
+        }
+        return min(playbackDuration, max(0, _playbackOffsetSeconds))
+    }
+
+    private var persistWorkItem: DispatchWorkItem?
+    private let persistQueue = DispatchQueue(label: "com.local.yourkaraoke.persist", qos: .utility)
 
     var selectedRecording: RecordingItem? {
         recordings.first { $0.id == selectedRecordingID }
@@ -176,6 +309,7 @@ final class AudioStudioController: ObservableObject {
         if let first = recordings.first {
             self.settings = first.settings
             self.playbackDuration = first.durationSeconds
+            self.selectedWaveformPeak = max(0.08, first.waveform.max() ?? 1.0)
             self.listeningMode = first.backingTrackID != nil ? .karaokeMix : .cleanVocal
         }
         refreshInputDevices()
@@ -188,7 +322,7 @@ final class AudioStudioController: ObservableObject {
             hasMicPermission = true
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
-                Task { @MainActor in
+                Task { @MainActor [weak self] in
                     self?.hasMicPermission = granted
                 }
             }
@@ -246,10 +380,13 @@ final class AudioStudioController: ObservableObject {
 
     func selectRecording(_ item: RecordingItem) {
         stopPlayback()
+        invalidatePlaybackCache()
         selectedRecordingID = item.id
         settings = item.settings
-        playbackTime = 0
+        _playbackOffsetSeconds = 0
         playbackDuration = item.durationSeconds
+        selectedWaveformPeak = max(0.08, item.waveform.max() ?? 1.0)
+        playbackSeekTick &+= 1
         listeningMode = item.backingTrackID != nil ? .karaokeMix : .cleanVocal
         if let btID = item.backingTrackID, backingTracks.contains(where: { $0.id == btID }) {
             activeBackingTrackID = btID
@@ -257,41 +394,43 @@ final class AudioStudioController: ObservableObject {
     }
 
     func applySettingsChange() {
-
         if let idx = recordings.firstIndex(where: { $0.id == selectedRecordingID }) {
             recordings[idx].settings = settings
-            persistLibrary()
+            schedulePersistLibrary()
         }
 
         if let eq = pbEQ {
-            VocalChainProcessor.configureEQ(eq, enabled: settings.vocalFX.vocalPolishEnabled)
+            VocalChainProcessor.configureEQ(eq, enabled: listeningMode != .originalMic && settings.vocalFX.vocalPolishEnabled)
         }
         if let comp = pbCompressor {
-            VocalChainProcessor.configureCompressor(comp, enabled: settings.vocalFX.vocalPolishEnabled)
+            VocalChainProcessor.configureCompressor(comp, enabled: listeningMode != .originalMic && settings.vocalFX.vocalPolishEnabled)
         }
         if let reverb = pbReverb {
-            VocalChainProcessor.configureReverb(reverb, preset: settings.vocalFX.reverbPreset, wetMix: settings.vocalFX.reverbMix)
+            VocalChainProcessor.configureReverb(
+                reverb,
+                preset: listeningMode != .originalMic ? settings.vocalFX.reverbPreset : .off,
+                wetMix: listeningMode != .originalMic ? settings.vocalFX.reverbMix : 0
+            )
         }
         if let vMix = pbVocalMixer {
-            vMix.outputVolume = listeningMode == .originalMic ? 0.0 : settings.vocalFX.vocalGain
+            vMix.outputVolume = settings.vocalFX.vocalGain
         }
         if let bMix = pbBackingMixer {
             bMix.outputVolume = listeningMode == .karaokeMix ? settings.vocalFX.backingGain : 0.0
         }
 
-        tapState.updateGate(
-            enabled: settings.noiseControl.gateEnabled,
-            thresholdDB: settings.noiseControl.gateThresholdDB
-        )
-
         if let eq = monEQ {
-            VocalChainProcessor.configureEQ(eq, enabled: settings.vocalFX.vocalPolishEnabled)
+            VocalChainProcessor.configureEQ(eq, enabled: settings.liveMonitorEnabled && settings.vocalFX.vocalPolishEnabled)
         }
         if let comp = monCompressor {
-            VocalChainProcessor.configureCompressor(comp, enabled: settings.vocalFX.vocalPolishEnabled)
+            VocalChainProcessor.configureCompressor(comp, enabled: settings.liveMonitorEnabled && settings.vocalFX.vocalPolishEnabled)
         }
         if let reverb = monReverb {
-            VocalChainProcessor.configureReverb(reverb, preset: settings.vocalFX.reverbPreset, wetMix: settings.vocalFX.reverbMix)
+            VocalChainProcessor.configureReverb(
+                reverb,
+                preset: settings.liveMonitorEnabled ? settings.vocalFX.reverbPreset : .off,
+                wetMix: settings.liveMonitorEnabled ? settings.vocalFX.reverbMix : 0
+            )
         }
         if let monGain = monGainMixer {
             monGain.outputVolume = settings.liveMonitorEnabled ? min(1.0, settings.vocalFX.vocalGain) : 0.0
@@ -300,9 +439,9 @@ final class AudioStudioController: ObservableObject {
 
     func setListeningMode(_ mode: ListeningMode) {
         listeningMode = mode
+        invalidatePlaybackCache()
         if isPlaying {
-            let t = playbackTime
-            stopPlayback()
+            let t = currentPlaybackTime()
             playSelectedRecording(from: t)
         }
     }
@@ -312,8 +451,7 @@ final class AudioStudioController: ObservableObject {
             let track = try store.importBackingTrack(from: url)
             backingTracks.insert(track, at: 0)
             activeBackingTrackID = track.id
-            persistLibrary()
-            statusMessage = "Imported \"\(track.title)\""
+            persistLibraryNow()
         } catch {
             errorMessage = "Could not import audio file: \(error.localizedDescription)"
         }
@@ -326,7 +464,7 @@ final class AudioStudioController: ObservableObject {
         if activeBackingTrackID == track.id {
             activeBackingTrackID = backingTracks.first?.id
         }
-        persistLibrary()
+        persistLibraryNow()
     }
 
     func togglePreviewBacking(_ track: BackingTrackInfo) {
@@ -420,7 +558,7 @@ final class AudioStudioController: ObservableObject {
                 interleaved: false
               ) else {
             try? FileManager.default.removeItem(at: folder)
-            errorMessage = "No active microphone input format found. Check your selected input device."
+            errorMessage = "No active microphone input format found."
             return
         }
 
@@ -451,10 +589,11 @@ final class AudioStudioController: ObservableObject {
         engine.connect(reverb, to: monMixer, format: stereoFormat)
         engine.connect(monMixer, to: engine.mainMixerNode, format: stereoFormat)
 
-        VocalChainProcessor.configureEQ(eq, enabled: settings.vocalFX.vocalPolishEnabled)
-        VocalChainProcessor.configureCompressor(comp, enabled: settings.vocalFX.vocalPolishEnabled)
-        VocalChainProcessor.configureReverb(reverb, preset: settings.vocalFX.reverbPreset, wetMix: settings.vocalFX.reverbMix)
-        monMixer.outputVolume = settings.liveMonitorEnabled ? min(1.0, settings.vocalFX.vocalGain) : 0.0
+        let monOn = settings.liveMonitorEnabled
+        VocalChainProcessor.configureEQ(eq, enabled: monOn && settings.vocalFX.vocalPolishEnabled)
+        VocalChainProcessor.configureCompressor(comp, enabled: monOn && settings.vocalFX.vocalPolishEnabled)
+        VocalChainProcessor.configureReverb(reverb, preset: monOn ? settings.vocalFX.reverbPreset : .off, wetMix: monOn ? settings.vocalFX.reverbMix : 0)
+        monMixer.outputVolume = monOn ? min(1.0, settings.vocalFX.vocalGain) : 0.0
 
         self.monEQ = eq
         self.monCompressor = comp
@@ -462,10 +601,6 @@ final class AudioStudioController: ObservableObject {
         self.monGainMixer = monMixer
 
         refQueue.reset()
-        tapState.updateGate(
-            enabled: settings.noiseControl.gateEnabled,
-            thresholdDB: settings.noiseControl.gateThresholdDB
-        )
         let useBacking = settings.playBackingTrackWhileRecording && activeBackingTrack != nil
         var backingPlayer: AVAudioPlayerNode?
         var refFile: AVAudioFile?
@@ -521,78 +656,74 @@ final class AudioStudioController: ObservableObject {
             }
         }
 
+        let nextCount = recordings.count + 1
+        self.activeRecordingTitle = useBacking && activeBackingTrack != nil
+            ? "\(activeBackingTrack!.title) — Take \(nextCount)"
+            : "Karaoke Take \(nextCount)"
+
         self.currentRefFile = refFile
+        self.recBackingPlayer = backingPlayer
         self.currentTakeID = takeID
-        self.currentTakeFrames = 0
-        self.liveLevels = Array(repeating: 0, count: 80)
+        self.pausedScrubTime = nil
         self.liveBackingActive = backingPlayer != nil
 
         let rawFile = currentRawMicFile
         let rFile = currentRefFile
         let queue = self.refQueue
         let state = self.tapState
-        let gate = RealtimeNoiseGate(sampleRate: sampleRate)
+        state.configure(sampleRate: sampleRate, barsPerSecond: liveBarsPerSecond)
 
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
             let snap = state.snapshot()
+            guard snap.isRecording && !snap.isPaused else { return }
             let n = Int(buffer.frameLength)
             guard n > 0, let data = buffer.floatChannelData else { return }
 
-            var mono = [Float](repeating: 0, count: n)
             let chCount = Int(buffer.format.channelCount)
-            if chCount == 1 {
-                mono.withUnsafeMutableBufferPointer { dst in
-                    dst.baseAddress!.update(from: data[0], count: n)
+            var monoPtr = UnsafePointer<Float>(data[0])
+            var mixedMono: [Float]? = nil
+
+            if let mBuf = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: AVAudioFrameCount(n)) {
+                mBuf.frameLength = AVAudioFrameCount(n)
+                let dst = mBuf.floatChannelData![0]
+                if chCount == 1 {
+                    dst.update(from: data[0], count: n)
+                } else {
+                    memset(dst, 0, n * MemoryLayout<Float>.size)
+                    var scale = 1.0 / Float(chCount)
+                    for ch in 0..<chCount {
+                        vDSP_vsma(data[ch], 1, &scale, dst, 1, dst, 1, vDSP_Length(n))
+                    }
                 }
+                try? rawFile?.write(from: mBuf)
+                monoPtr = UnsafePointer(dst)
+            } else if chCount > 1 {
+                var tmp = [Float](repeating: 0, count: n)
+                var scale = 1.0 / Float(chCount)
+                tmp.withUnsafeMutableBufferPointer { dstBuf in
+                    let p = dstBuf.baseAddress!
+                    for ch in 0..<chCount {
+                        vDSP_vsma(data[ch], 1, &scale, p, 1, p, 1, vDSP_Length(n))
+                    }
+                }
+                mixedMono = tmp
+            }
+
+            if let rFile = rFile {
+                let refChunk = queue.pop(count: n)
+                if let rBuf = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: AVAudioFrameCount(n)) {
+                    rBuf.frameLength = AVAudioFrameCount(n)
+                    refChunk.withUnsafeBufferPointer { src in
+                        rBuf.floatChannelData![0].update(from: src.baseAddress!, count: n)
+                    }
+                    try? rFile.write(from: rBuf)
+                }
+            }
+
+            if let tmp = mixedMono {
+                tmp.withUnsafeBufferPointer { state.pushSamples($0.baseAddress!, frameCount: n) }
             } else {
-                let scale = 1.0 / Float(chCount)
-                for ch in 0..<chCount {
-                    for i in 0..<n { mono[i] += data[ch][i] * scale }
-                }
-            }
-
-            var meterCopy = mono
-            let rmsVal = AudioBufferUtils.rms(meterCopy)
-            let db = AudioBufferUtils.linearToDB(rmsVal)
-            meterCopy.withUnsafeMutableBufferPointer { ptr in
-                gate.processBlock(ptr.baseAddress!, frameCount: n, enabled: snap.gateEnabled, thresholdDB: snap.gateThresholdDB)
-            }
-            let gateOpen = gate.isGateOpen
-            let peak = meterCopy.map { abs($0) }.max() ?? 0
-
-            if snap.isRecording && !snap.isPaused {
-                if let mBuf = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: AVAudioFrameCount(n)) {
-                    mBuf.frameLength = AVAudioFrameCount(n)
-                    mono.withUnsafeBufferPointer { src in
-                        mBuf.floatChannelData![0].update(from: src.baseAddress!, count: n)
-                    }
-                    try? rawFile?.write(from: mBuf)
-                }
-
-                if let rFile = rFile {
-                    let refChunk = queue.pop(count: n)
-                    if let rBuf = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: AVAudioFrameCount(n)) {
-                        rBuf.frameLength = AVAudioFrameCount(n)
-                        refChunk.withUnsafeBufferPointer { src in
-                            rBuf.floatChannelData![0].update(from: src.baseAddress!, count: n)
-                        }
-                        try? rFile.write(from: rBuf)
-                    }
-                }
-            }
-
-            if snap.isRecording && state.shouldSendUIUpdate(minInterval: 0.04) {
-                let isPaused = snap.isPaused
-                Task { @MainActor [weak self] in
-                    guard let self = self, self.isRecording else { return }
-                    self.liveInputLevelDB = db
-                    self.liveGateOpen = gateOpen
-                    if !isPaused {
-                        self.currentTakeFrames += Int64(n)
-                        self.liveLevels.removeFirst()
-                        self.liveLevels.append(min(1.0, peak * 2.4))
-                    }
-                }
+                state.pushSamples(monoPtr, frameCount: n)
             }
         }
 
@@ -603,17 +734,6 @@ final class AudioStudioController: ObservableObject {
             recordEngine = engine
             isRecording = true
             isRecordingPaused = false
-            recAccumulated = 0
-            recStartDate = Date()
-            recordingElapsed = 0
-
-            recTimer?.invalidate()
-            recTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self = self, self.isRecording, !self.isRecordingPaused, let start = self.recStartDate else { return }
-                    self.recordingElapsed = self.recAccumulated + Date().timeIntervalSince(start)
-                }
-            }
         } catch {
             tapState.setRecording(false, paused: false)
             errorMessage = "Could not start audio engine: \(error.localizedDescription)"
@@ -625,46 +745,44 @@ final class AudioStudioController: ObservableObject {
     func togglePauseRecording() {
         guard isRecording else { return }
         if isRecordingPaused {
+            pausedScrubTime = nil
             isRecordingPaused = false
             tapState.setRecording(true, paused: false)
-            recStartDate = Date()
+            recBackingPlayer?.play()
         } else {
-            if let start = recStartDate {
-                recAccumulated += Date().timeIntervalSince(start)
-            }
-            recStartDate = nil
-            isRecordingPaused = true
             tapState.setRecording(true, paused: true)
+            recBackingPlayer?.pause()
+            pausedScrubTime = Double(tapState.currentFrames()) / currentTakeSampleRate
+            isRecordingPaused = true
         }
+    }
+
+    func scrubPausedRecording(to seconds: Double) {
+        guard isRecording && isRecordingPaused else { return }
+        let dur = Double(tapState.currentFrames()) / currentTakeSampleRate
+        pausedScrubTime = max(0, min(dur, seconds))
     }
 
     func stopRecording() {
         guard isRecording, let takeID = currentTakeID else { return }
-        let finalDuration = max(0.1, recordingElapsed)
+        let finalDuration = max(0.1, Double(tapState.currentFrames()) / currentTakeSampleRate)
+        let capturedLevels = tapState.levelsSnapshot()
         let hadRef = currentRefFile != nil
         let usedBacking = (settings.playBackingTrackWhileRecording ? activeBackingTrack : nil)
         let takeSettings = settings
+        let title = activeRecordingTitle
 
         isRecording = false
         isRecordingPaused = false
+        pausedScrubTime = nil
         tapState.setRecording(false, paused: false)
         liveBackingActive = false
-        recTimer?.invalidate()
-        recTimer = nil
 
         cleanupRecordEngine()
 
-        let count = recordings.count + 1
-        let defaultTitle: String
-        if let bt = usedBacking {
-            defaultTitle = "\(bt.title) — Take \(count)"
-        } else {
-            defaultTitle = "Karaoke Take \(count)"
-        }
-
         let item = RecordingItem(
             id: takeID,
-            title: defaultTitle,
+            title: title,
             createdAt: Date(),
             durationSeconds: finalDuration,
             rawMicFilename: "mic_raw.caf",
@@ -672,15 +790,20 @@ final class AudioStudioController: ObservableObject {
             cleanVocalFilename: nil,
             backingTrackID: usedBacking?.id,
             backingTrackTitle: usedBacking?.title,
-            waveform: liveLevels,
+            waveform: capturedLevels,
             echoStats: nil,
             settings: takeSettings
         )
 
         recordings.insert(item, at: 0)
         selectedRecordingID = item.id
+        selectedWaveformPeak = max(0.08, capturedLevels.max() ?? 1.0)
+        _playbackOffsetSeconds = 0
+        playbackDuration = finalDuration
+        playbackSeekTick &+= 1
         listeningMode = usedBacking != nil ? .karaokeMix : .cleanVocal
-        persistLibrary()
+        invalidatePlaybackCache()
+        persistLibraryNow()
 
         processRecording(item)
     }
@@ -693,6 +816,7 @@ final class AudioStudioController: ObservableObject {
         recordEngine = nil
         currentRawMicFile = nil
         currentRefFile = nil
+        recBackingPlayer = nil
         monEQ = nil
         monCompressor = nil
         monReverb = nil
@@ -702,6 +826,7 @@ final class AudioStudioController: ObservableObject {
     func processRecording(_ item: RecordingItem, customReferenceTrackID: UUID? = nil) {
         guard !isProcessing else { return }
         stopPlayback()
+        invalidatePlaybackCache()
 
         let rawURL = store.rawMicURL(for: item)
         let cleanURL = store.recordingFolder(for: item.id).appendingPathComponent("clean_vocal.wav")
@@ -724,7 +849,7 @@ final class AudioStudioController: ObservableObject {
 
         isProcessing = true
         processingProgress = 0.02
-        processingMessage = refURL != nil ? "Analyzing backing track echo..." : "Polishing vocal take..."
+        processingMessage = refURL != nil ? "Removing echo..." : "Processing..."
 
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
@@ -756,17 +881,15 @@ final class AudioStudioController: ObservableObject {
                         }
                         if self.selectedRecordingID == item.id {
                             self.playbackDuration = self.recordings[idx].durationSeconds
+                            self.selectedWaveformPeak = max(0.08, output.waveform.max() ?? 1.0)
+                            self.invalidatePlaybackCache()
+                            self.playbackSeekTick &+= 1
                         }
-                        self.persistLibrary()
+                        self.persistLibraryNow()
                     }
                     self.isProcessing = false
                     self.processingProgress = 1.0
                     self.processingMessage = ""
-                    if let stats = output.echoStats, stats.wasApplied {
-                        self.statusMessage = String(format: "Echo cancelled: %.1f dB (delay %.0f ms)", stats.totalERLEdB, stats.alignment.delayMs)
-                    } else {
-                        self.statusMessage = "Vocal take ready!"
-                    }
                 }
             } catch {
                 await MainActor.run { [weak self] in
@@ -783,7 +906,7 @@ final class AudioStudioController: ObservableObject {
         item.settings = settings
         if let idx = recordings.firstIndex(where: { $0.id == item.id }) {
             recordings[idx].settings = settings
-            persistLibrary()
+            persistLibraryNow()
         }
         processRecording(item)
     }
@@ -793,25 +916,133 @@ final class AudioStudioController: ObservableObject {
         processRecording(item, customReferenceTrackID: track.id)
     }
 
+    private func invalidatePlaybackCache() {
+        cachedRecID = nil
+        cachedMode = nil
+        cachedVocalMono = nil
+        cachedBackingChannels = nil
+    }
+
+    private func ensurePlaybackCache(for item: RecordingItem) throws {
+        if cachedRecID == item.id && cachedMode == listeningMode && cachedVocalMono != nil {
+            return
+        }
+        let sr = AudioBufferUtils.defaultSampleRate
+        let vocalURL = store.cleanVocalURL(for: item) ?? store.rawMicURL(for: item)
+        let rawURL = store.rawMicURL(for: item)
+        let activeVocalURL = (listeningMode == .originalMic) ? rawURL : vocalURL
+        guard FileManager.default.fileExists(atPath: activeVocalURL.path) else {
+            cachedVocalMono = []
+            cachedBackingChannels = nil
+            return
+        }
+        let vocalLoaded = try AudioBufferUtils.loadAudioFile(url: activeVocalURL, targetSampleRate: sr, forceMono: true)
+        var backingCh: [[Float]]? = nil
+        if listeningMode == .karaokeMix {
+            let backingURL: URL?
+            if let btID = item.backingTrackID, let track = backingTracks.first(where: { $0.id == btID }) {
+                backingURL = store.backingTrackURL(for: track)
+            } else {
+                backingURL = store.alignedRefURL(for: item)
+            }
+            if let bURL = backingURL, FileManager.default.fileExists(atPath: bURL.path) {
+                backingCh = try AudioBufferUtils.loadAudioFile(url: bURL, targetSampleRate: sr, forceMono: false).channels
+            }
+        }
+        cachedRecID = item.id
+        cachedMode = listeningMode
+        cachedVocalMono = vocalLoaded.channels[0]
+        cachedBackingChannels = backingCh
+        cachedSampleRate = sr
+    }
+
     func togglePlayback() {
         if isPlaying {
+            _playbackOffsetSeconds = currentPlaybackTime()
             stopPlayback()
+            playbackSeekTick &+= 1
         } else {
-            playSelectedRecording(from: playbackTime >= max(0, playbackDuration - 0.15) ? 0 : playbackTime)
+            let cur = currentPlaybackTime()
+            playSelectedRecording(from: cur >= max(0, playbackDuration - 0.15) ? 0 : cur)
         }
     }
 
     func seek(to seconds: Double) {
         let clamped = max(0, min(playbackDuration, seconds))
-        playbackTime = clamped
+        _playbackOffsetSeconds = clamped
         if isPlaying {
-            stopPlayback()
-            playSelectedRecording(from: clamped)
+            reschedulePlayingBuffers(from: clamped)
+            schedulePlaybackEndTimer(remaining: playbackDuration - clamped)
+        } else {
+            playbackSeekTick &+= 1
         }
     }
 
     func skip(by delta: Double) {
-        seek(to: playbackTime + delta)
+        seek(to: currentPlaybackTime() + delta)
+    }
+
+    private func schedulePlaybackEndTimer(remaining: Double) {
+        pbEndTimer?.invalidate()
+        pbEndTimer = nil
+        let delay = max(0.05, remaining)
+        pbEndTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self = self, self.isPlaying else { return }
+                self._playbackOffsetSeconds = self.playbackDuration
+                self.stopPlayback()
+                self.playbackSeekTick &+= 1
+            }
+        }
+    }
+
+    private func reschedulePlayingBuffers(from startTime: Double) {
+        guard let vPlayer = pbVocalPlayer,
+              let bPlayer = pbBackingPlayer,
+              let vocalMono = cachedVocalMono else { return }
+
+        let sr = cachedSampleRate
+        guard let stereoFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sr, channels: 2, interleaved: false) else { return }
+
+        let startFrame = min(vocalMono.count, max(0, Int(startTime * sr)))
+        let remainingVocal = vocalMono.count - startFrame
+
+        vPlayer.stop()
+        bPlayer.stop()
+
+        if remainingVocal > 0,
+           let vBuf = AVAudioPCMBuffer(pcmFormat: stereoFormat, frameCapacity: AVAudioFrameCount(remainingVocal)) {
+            vBuf.frameLength = AVAudioFrameCount(remainingVocal)
+            vocalMono.withUnsafeBufferPointer { src in
+                vBuf.floatChannelData![0].update(from: src.baseAddress! + startFrame, count: remainingVocal)
+                vBuf.floatChannelData![1].update(from: src.baseAddress! + startFrame, count: remainingVocal)
+            }
+            vPlayer.scheduleBuffer(vBuf, at: nil)
+            vPlayer.play()
+        }
+
+        if listeningMode == .karaokeMix, let backing = cachedBackingChannels, !backing.isEmpty {
+            let bCount = backing.map(\.count).min() ?? 0
+            let bStart = min(bCount, startFrame)
+            let bRem = min(remainingVocal, bCount - bStart)
+            if bRem > 0,
+               let bBuf = AVAudioPCMBuffer(pcmFormat: stereoFormat, frameCapacity: AVAudioFrameCount(bRem)) {
+                bBuf.frameLength = AVAudioFrameCount(bRem)
+                backing[0].withUnsafeBufferPointer { srcL in
+                    bBuf.floatChannelData![0].update(from: srcL.baseAddress! + bStart, count: bRem)
+                }
+                let right = backing.count > 1 ? backing[1] : backing[0]
+                right.withUnsafeBufferPointer { srcR in
+                    bBuf.floatChannelData![1].update(from: srcR.baseAddress! + bStart, count: bRem)
+                }
+                bPlayer.scheduleBuffer(bBuf, at: nil)
+                bPlayer.play()
+            }
+        }
+
+        _playbackOffsetSeconds = startTime
+        _playbackHostTime = CFAbsoluteTimeGetCurrent()
+        pbScheduleGeneration += 1
     }
 
     func playSelectedRecording(from startTime: Double = 0) {
@@ -819,20 +1050,11 @@ final class AudioStudioController: ObservableObject {
         stopPreviewBacking()
         stopPlayback()
 
-        let sr = AudioBufferUtils.defaultSampleRate
-        guard let stereoFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sr, channels: 2, interleaved: false) else { return }
-
         do {
-            let vocalURL = store.cleanVocalURL(for: item) ?? store.rawMicURL(for: item)
-            let rawURL = store.rawMicURL(for: item)
-
-            let activeVocalURL = (listeningMode == .originalMic) ? rawURL : vocalURL
-            guard FileManager.default.fileExists(atPath: activeVocalURL.path) else { return }
-
-            let vocalLoaded = try AudioBufferUtils.loadAudioFile(url: activeVocalURL, targetSampleRate: sr, forceMono: true)
-            let vocalMono = vocalLoaded.channels[0]
-            let startFrame = min(vocalMono.count, max(0, Int(startTime * sr)))
-            let remainingVocal = vocalMono.count - startFrame
+            try ensurePlaybackCache(for: item)
+            guard let vocalMono = cachedVocalMono, !vocalMono.isEmpty else { return }
+            let sr = cachedSampleRate
+            guard let stereoFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sr, channels: 2, interleaved: false) else { return }
 
             let engine = AVAudioEngine()
             let vocalPlayer = AVAudioPlayerNode()
@@ -868,52 +1090,6 @@ final class AudioStudioController: ObservableObject {
             vocalMixer.outputVolume = settings.vocalFX.vocalGain
             backingMixer.outputVolume = (listeningMode == .karaokeMix) ? settings.vocalFX.backingGain : 0.0
 
-            if remainingVocal > 0,
-               let vBuf = AVAudioPCMBuffer(pcmFormat: stereoFormat, frameCapacity: AVAudioFrameCount(remainingVocal)) {
-                vBuf.frameLength = AVAudioFrameCount(remainingVocal)
-                vocalMono.withUnsafeBufferPointer { src in
-                    vBuf.floatChannelData![0].update(from: src.baseAddress! + startFrame, count: remainingVocal)
-                    vBuf.floatChannelData![1].update(from: src.baseAddress! + startFrame, count: remainingVocal)
-                }
-                vocalPlayer.scheduleBuffer(vBuf, at: nil)
-                self.pbVocalBuffer = vBuf
-            }
-
-            if listeningMode == .karaokeMix {
-                let backingURL: URL?
-                if let btID = item.backingTrackID, let track = backingTracks.first(where: { $0.id == btID }) {
-                    backingURL = store.backingTrackURL(for: track)
-                } else {
-                    backingURL = store.alignedRefURL(for: item)
-                }
-
-                if let bURL = backingURL, FileManager.default.fileExists(atPath: bURL.path) {
-                    let bLoaded = try AudioBufferUtils.loadAudioFile(url: bURL, targetSampleRate: sr, forceMono: false)
-                    let bCount = bLoaded.channels.map(\.count).min() ?? 0
-                    let bStart = min(bCount, startFrame)
-                    let bRem = min(remainingVocal, bCount - bStart)
-                    if bRem > 0,
-                       let bBuf = AVAudioPCMBuffer(pcmFormat: stereoFormat, frameCapacity: AVAudioFrameCount(bRem)) {
-                        bBuf.frameLength = AVAudioFrameCount(bRem)
-                        bLoaded.channels[0].withUnsafeBufferPointer { srcL in
-                            bBuf.floatChannelData![0].update(from: srcL.baseAddress! + bStart, count: bRem)
-                        }
-                        let right = bLoaded.channels.count > 1 ? bLoaded.channels[1] : bLoaded.channels[0]
-                        right.withUnsafeBufferPointer { srcR in
-                            bBuf.floatChannelData![1].update(from: srcR.baseAddress! + bStart, count: bRem)
-                        }
-                        backingPlayer.scheduleBuffer(bBuf, at: nil)
-                        self.pbBackingBuffer = bBuf
-                    }
-                }
-            }
-
-            try engine.start()
-            vocalPlayer.play()
-            if listeningMode == .karaokeMix && pbBackingBuffer != nil {
-                backingPlayer.play()
-            }
-
             playbackEngine = engine
             pbVocalPlayer = vocalPlayer
             pbBackingPlayer = backingPlayer
@@ -922,32 +1098,20 @@ final class AudioStudioController: ObservableObject {
             pbReverb = reverb
             pbVocalMixer = vocalMixer
             pbBackingMixer = backingMixer
-            pbStartOffsetSeconds = startTime
-            pbStartHostTime = Date()
             playbackDuration = Double(vocalMono.count) / sr
-            isPlaying = true
 
-            pbTimer?.invalidate()
-            pbTimer = Timer.scheduledTimer(withTimeInterval: 0.04, repeats: true) { [weak self] _ in
-                Task { @MainActor in
-                    guard let self = self, self.isPlaying else { return }
-                    let t = self.pbStartOffsetSeconds + Date().timeIntervalSince(self.pbStartHostTime)
-                    if t >= self.playbackDuration {
-                        self.playbackTime = self.playbackDuration
-                        self.stopPlayback()
-                    } else {
-                        self.playbackTime = t
-                    }
-                }
-            }
+            try engine.start()
+            reschedulePlayingBuffers(from: startTime)
+            isPlaying = true
+            schedulePlaybackEndTimer(remaining: playbackDuration - startTime)
         } catch {
             errorMessage = "Playback failed: \(error.localizedDescription)"
         }
     }
 
     func stopPlayback() {
-        pbTimer?.invalidate()
-        pbTimer = nil
+        pbEndTimer?.invalidate()
+        pbEndTimer = nil
         playbackEngine?.stop()
         playbackEngine = nil
         pbVocalPlayer = nil
@@ -957,9 +1121,6 @@ final class AudioStudioController: ObservableObject {
         pbReverb = nil
         pbVocalMixer = nil
         pbBackingMixer = nil
-        pbVocalBuffer = nil
-        pbBackingBuffer = nil
-        pbRawBuffer = nil
         isPlaying = false
     }
 
@@ -967,12 +1128,13 @@ final class AudioStudioController: ObservableObject {
         let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let idx = recordings.firstIndex(where: { $0.id == item.id }) else { return }
         recordings[idx].title = trimmed
-        persistLibrary()
+        persistLibraryNow()
     }
 
     func deleteRecording(_ item: RecordingItem) {
         if selectedRecordingID == item.id {
             stopPlayback()
+            invalidatePlaybackCache()
         }
         store.deleteRecording(item)
         recordings.removeAll { $0.id == item.id }
@@ -981,12 +1143,16 @@ final class AudioStudioController: ObservableObject {
             if let next = selectedRecording {
                 settings = next.settings
                 playbackDuration = next.durationSeconds
+                selectedWaveformPeak = max(0.08, next.waveform.max() ?? 1.0)
+                _playbackOffsetSeconds = 0
             } else {
                 playbackDuration = 0
-                playbackTime = 0
+                _playbackOffsetSeconds = 0
+                selectedWaveformPeak = 1.0
             }
+            playbackSeekTick &+= 1
         }
-        persistLibrary()
+        persistLibraryNow()
     }
 
     func revealInFinder(_ item: RecordingItem) {
@@ -1012,7 +1178,7 @@ final class AudioStudioController: ObservableObject {
 
         isProcessing = true
         processingProgress = 0.2
-        processingMessage = "Rendering \(suffix)..."
+        processingMessage = "Exporting..."
 
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
@@ -1037,7 +1203,6 @@ final class AudioStudioController: ObservableObject {
                 await MainActor.run { [weak self] in
                     self?.isProcessing = false
                     self?.processingMessage = ""
-                    self?.statusMessage = "Exported \(destURL.lastPathComponent)"
                     NSWorkspace.shared.activateFileViewerSelecting([destURL])
                 }
             } catch {
@@ -1050,7 +1215,25 @@ final class AudioStudioController: ObservableObject {
         }
     }
 
-    private func persistLibrary() {
-        store.saveState(recordings: recordings, backingTracks: backingTracks)
+    private func schedulePersistLibrary() {
+        persistWorkItem?.cancel()
+        let recsSnapshot = recordings
+        let tracksSnapshot = backingTracks
+        let storeRef = store
+        let item = DispatchWorkItem {
+            storeRef.saveState(recordings: recsSnapshot, backingTracks: tracksSnapshot)
+        }
+        persistWorkItem = item
+        persistQueue.asyncAfter(deadline: .now() + 0.45, execute: item)
+    }
+
+    private func persistLibraryNow() {
+        persistWorkItem?.cancel()
+        let recsSnapshot = recordings
+        let tracksSnapshot = backingTracks
+        let storeRef = store
+        persistQueue.async {
+            storeRef.saveState(recordings: recsSnapshot, backingTracks: tracksSnapshot)
+        }
     }
 }
