@@ -1,0 +1,37 @@
+# Swift Package Manager & build artifacts
+.build/
+.swiftpm/
+Packages/
+*.xcodeproj
+*.xcworkspace
+*.xcuserdata
+DerivedData/
+
+# Bundled macOS app (installs to /Applications/Your Karaoke.app)
+*.app
+*.icns
+*.dSYM.zip
+*.dSYM
+
+# Audio / personal recordings & local caches
+*.caf
+*.wav
+*.m4a
+*.mp3
+*.flac
+library.json
+
+# macOS & editor clutter
+.DS_Store
+._*
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+
+# Environment / secrets
+.env
+.env.*
+*.pem
+*.key
