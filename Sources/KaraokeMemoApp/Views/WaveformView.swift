@@ -23,16 +23,14 @@ private struct TrackpadScrollView: NSViewRepresentable {
         private var lastDragX: CGFloat = 0
 
         override var acceptsFirstResponder: Bool { true }
-
-        override func hitTest(_ point: NSPoint) -> NSView? {
-            return bounds.contains(point) ? self : nil
-        }
+        override var isOpaque: Bool { false }
 
         override func scrollWheel(with event: NSEvent) {
             let dx = event.hasPreciseScrollingDeltas ? event.scrollingDeltaX : event.scrollingDeltaX * 10
             let dy = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 10
-            if abs(dx) >= abs(dy) * 0.4 && abs(dx) > 0.05 {
-                onScrollDelta?(dx)
+            let delta = abs(dx) >= abs(dy) ? dx : dy
+            if abs(delta) > 0.01 {
+                onScrollDelta?(delta)
             } else {
                 super.scrollWheel(with: event)
             }
@@ -63,6 +61,7 @@ struct ZoomedWaveformView: View {
     let isPaused: Bool
     var fixedBarsPerSecond: Double? = nil
     var onSeek: ((Double) -> Void)?
+    var onSeekDelta: ((Double) -> Void)? = nil
 
     private let visibleSeconds: Double = 10.0
     private let rulerHeight: CGFloat = 24
@@ -121,13 +120,19 @@ struct ZoomedWaveformView: View {
                     TrackpadScrollView(
                         onScrollDelta: { dx in
                             let dt = -Double(dx / pixelsPerSecond)
-                            let target = max(0, min(duration, currentTime + dt))
-                            onSeek?(target)
+                            if let onSeekDelta = onSeekDelta {
+                                onSeekDelta(dt)
+                            } else {
+                                onSeek?(max(0, min(duration, currentTime + dt)))
+                            }
                         },
                         onDragDelta: { dx in
                             let dt = -Double(dx / pixelsPerSecond)
-                            let target = max(0, min(duration, currentTime + dt))
-                            onSeek?(target)
+                            if let onSeekDelta = onSeekDelta {
+                                onSeekDelta(dt)
+                            } else {
+                                onSeek?(max(0, min(duration, currentTime + dt)))
+                            }
                         }
                     )
                     .frame(width: w, height: totalH)
@@ -168,14 +173,27 @@ struct ZoomedWaveformView: View {
                 let pxPerBar = CGFloat(secPerBar) * pixelsPerSecond
                 let maxBarHeight = waveH * 0.62
                 let barW: CGFloat = 1.4
+                let splitFuture = isLive && isPaused && currentTime < duration - 0.04
+                var keptPath = Path()
+                var futurePath = Path()
                 for localIdx in 0..<levels.count {
                     let globalIdx = sliceStartIndex + localIdx
                     let x = startX + CGFloat(globalIdx) * pxPerBar
                     guard x >= -barW && x <= width + barW else { continue }
                     let norm = max(0, min(1.0, levels[localIdx]))
                     let barH = norm <= 0.001 ? 1.5 : max(2.0, CGFloat(norm) * maxBarHeight)
-                    combinedPath.addRect(CGRect(x: x - barW / 2, y: midY - barH / 2, width: barW, height: barH))
+                    let rect = CGRect(x: x - barW / 2, y: midY - barH / 2, width: barW, height: barH)
+                    if splitFuture && x > centerX + 0.5 {
+                        futurePath.addRect(rect)
+                    } else {
+                        keptPath.addRect(rect)
+                    }
                 }
+                context.fill(keptPath, with: .color(color))
+                if splitFuture {
+                    context.fill(futurePath, with: .color(color.opacity(0.28)))
+                }
+                return
             } else {
                 guard duration > 0 else { return }
                 let barSpacing: CGFloat = 4.2
@@ -287,15 +305,25 @@ struct OverviewMinimapView: View {
                             ? Color(red: 1.0, green: 0.34, blue: 0.28).opacity(0.90)
                             : .white.opacity(0.82)
 
-                        var path = Path()
+                        let splitFuture = isLive && isPaused && currentTime < duration - 0.04
+                        var keptPath = Path()
+                        var futurePath = Path()
                         for i in 0..<barCount {
                             let idx = min(levels.count - 1, Int(Double(i) / Double(barCount) * Double(levels.count)))
                             let norm = min(1.0, levels[idx] / normPeak)
                             let barH = max(1.5, CGFloat(norm) * (h * 0.68))
                             let x = CGFloat(i) * barSpacing + barSpacing / 2
-                            path.addRect(CGRect(x: x - 0.7, y: midY - barH / 2, width: 1.4, height: barH))
+                            let rect = CGRect(x: x - 0.7, y: midY - barH / 2, width: 1.4, height: barH)
+                            if splitFuture && x > headX + 0.5 {
+                                futurePath.addRect(rect)
+                            } else {
+                                keptPath.addRect(rect)
+                            }
                         }
-                        context.fill(path, with: .color(color))
+                        context.fill(keptPath, with: .color(color))
+                        if splitFuture {
+                            context.fill(futurePath, with: .color(color.opacity(0.28)))
+                        }
                     }
                     .clipShape(RoundedRectangle(cornerRadius: 5))
 

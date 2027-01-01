@@ -10,9 +10,9 @@ struct RecordingStageView: View {
             VStack(spacing: 0) {
             ZStack {
                 if controller.isRecording {
-                    TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: controller.isRecordingPaused)) { _ in
+                    if controller.isRecordingPaused {
                         let elapsed = controller.liveRecordingElapsed()
-                        let displayTime = controller.pausedScrubTime ?? elapsed
+                        let displayTime = max(0, min(elapsed, controller.pausedScrubTime ?? elapsed))
                         let centerBar = Int((displayTime * controller.liveBarsPerSecond).rounded())
                         let halfBars = Int((6.0 * controller.liveBarsPerSecond).rounded())
                         let startIdx = max(0, centerBar - halfBars)
@@ -28,28 +28,65 @@ struct RecordingStageView: View {
                             duration: elapsed,
                             currentTime: displayTime,
                             isLive: true,
-                            isPaused: controller.isRecordingPaused,
+                            isPaused: true,
                             fixedBarsPerSecond: controller.liveBarsPerSecond,
                             onSeek: { sec in
                                 controller.scrubPausedRecording(to: sec)
+                            },
+                            onSeekDelta: { dt in
+                                controller.scrubPausedRecording(by: dt)
                             }
                         )
+                    } else {
+                        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: false)) { _ in
+                            let elapsed = controller.liveRecordingElapsed()
+                            let centerBar = Int((elapsed * controller.liveBarsPerSecond).rounded())
+                            let halfBars = Int((6.0 * controller.liveBarsPerSecond).rounded())
+                            let startIdx = max(0, centerBar - halfBars)
+                            let endIdx = max(startIdx, centerBar + halfBars)
+                            let totalBars = controller.liveLevelsCount()
+                            let slice: [Float] = totalBars > 0 && startIdx < totalBars
+                                ? controller.liveLevelsSlice(range: startIdx...min(totalBars - 1, endIdx))
+                                : []
+                            ZoomedWaveformView(
+                                levels: slice,
+                                sliceStartIndex: startIdx,
+                                maxAmplitude: 1.0,
+                                duration: elapsed,
+                                currentTime: elapsed,
+                                isLive: true,
+                                isPaused: false,
+                                fixedBarsPerSecond: controller.liveBarsPerSecond
+                            )
+                        }
                     }
                 } else if let rec = controller.selectedRecording {
                     let _ = controller.playbackSeekTick
-                    TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !controller.isPlaying)) { _ in
-                        let t = controller.currentPlaybackTime()
+                    if controller.isPlaying {
+                        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: false)) { _ in
+                            ZoomedWaveformView(
+                                levels: rec.waveform.isEmpty ? Array(repeating: 0.04, count: 120) : rec.waveform,
+                                sliceStartIndex: 0,
+                                maxAmplitude: controller.selectedWaveformPeak,
+                                duration: max(0.01, controller.playbackDuration),
+                                currentTime: controller.currentPlaybackTime(),
+                                isLive: false,
+                                isPaused: false,
+                                onSeek: { sec in controller.seek(to: sec) },
+                                onSeekDelta: { dt in controller.skip(by: dt) }
+                            )
+                        }
+                    } else {
                         ZoomedWaveformView(
                             levels: rec.waveform.isEmpty ? Array(repeating: 0.04, count: 120) : rec.waveform,
                             sliceStartIndex: 0,
                             maxAmplitude: controller.selectedWaveformPeak,
                             duration: max(0.01, controller.playbackDuration),
-                            currentTime: t,
+                            currentTime: controller.currentPlaybackTime(),
                             isLive: false,
                             isPaused: false,
-                            onSeek: { sec in
-                                controller.seek(to: sec)
-                            }
+                            onSeek: { sec in controller.seek(to: sec) },
+                            onSeekDelta: { dt in controller.skip(by: dt) }
                         )
                     }
                 } else {
@@ -79,36 +116,61 @@ struct RecordingStageView: View {
 
             VStack(spacing: 12) {
                 if controller.isRecording {
-                    TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: controller.isRecordingPaused)) { _ in
-                        let elapsed = controller.liveRecordingElapsed()
-                        let displayTime = controller.pausedScrubTime ?? elapsed
-                        OverviewMinimapView(
-                            levels: controller.liveMinimapLevels(targetCount: 320),
-                            maxAmplitude: 1.0,
-                            duration: elapsed,
-                            currentTime: displayTime,
-                            isLive: true,
-                            isPaused: controller.isRecordingPaused,
-                            onSeek: { sec in
-                                controller.scrubPausedRecording(to: sec)
+                    Group {
+                        if controller.isRecordingPaused {
+                            let elapsed = controller.liveRecordingElapsed()
+                            let displayTime = max(0, min(elapsed, controller.pausedScrubTime ?? elapsed))
+                            OverviewMinimapView(
+                                levels: controller.liveMinimapLevels(targetCount: 320),
+                                maxAmplitude: 1.0,
+                                duration: elapsed,
+                                currentTime: displayTime,
+                                isLive: true,
+                                isPaused: true,
+                                onSeek: { sec in
+                                    controller.scrubPausedRecording(to: sec)
+                                }
+                            )
+                        } else {
+                            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: false)) { _ in
+                                let elapsed = controller.liveRecordingElapsed()
+                                OverviewMinimapView(
+                                    levels: controller.liveMinimapLevels(targetCount: 320),
+                                    maxAmplitude: 1.0,
+                                    duration: elapsed,
+                                    currentTime: elapsed,
+                                    isLive: true,
+                                    isPaused: false
+                                )
                             }
-                        )
+                        }
                     }
                     .padding(.horizontal, 26)
                     .padding(.top, 14)
                 } else if let rec = controller.selectedRecording {
                     let _ = controller.playbackSeekTick
-                    TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !controller.isPlaying)) { _ in
-                        OverviewMinimapView(
-                            levels: rec.waveform.isEmpty ? Array(repeating: 0.04, count: 120) : rec.waveform,
-                            maxAmplitude: controller.selectedWaveformPeak,
-                            duration: max(0.01, controller.playbackDuration),
-                            currentTime: controller.currentPlaybackTime(),
-                            isLive: false,
-                            onSeek: { sec in
-                                controller.seek(to: sec)
+                    Group {
+                        if controller.isPlaying {
+                            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: false)) { _ in
+                                OverviewMinimapView(
+                                    levels: rec.waveform.isEmpty ? Array(repeating: 0.04, count: 120) : rec.waveform,
+                                    maxAmplitude: controller.selectedWaveformPeak,
+                                    duration: max(0.01, controller.playbackDuration),
+                                    currentTime: controller.currentPlaybackTime(),
+                                    isLive: false,
+                                    onSeek: { sec in controller.seek(to: sec) }
+                                )
                             }
-                        )
+                        } else {
+                            OverviewMinimapView(
+                                levels: rec.waveform.isEmpty ? Array(repeating: 0.04, count: 120) : rec.waveform,
+                                maxAmplitude: controller.selectedWaveformPeak,
+                                duration: max(0.01, controller.playbackDuration),
+                                currentTime: controller.currentPlaybackTime(),
+                                isLive: false,
+                                onSeek: { sec in controller.seek(to: sec) }
+                            )
+                        }
                     }
                     .padding(.horizontal, 26)
                     .padding(.top, 12)
@@ -133,15 +195,27 @@ struct RecordingStageView: View {
                 }
 
                 if controller.isRecording {
-                    TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: controller.isRecordingPaused)) { _ in
+                    if controller.isRecordingPaused {
                         let t = controller.pausedScrubTime ?? controller.liveRecordingElapsed()
                         Text(RecordingItem.formatTimecodeHundredths(t))
                             .font(.system(size: 29, weight: .semibold, design: .rounded).monospacedDigit())
                             .foregroundStyle(.white)
+                    } else {
+                        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: false)) { _ in
+                            Text(RecordingItem.formatTimecodeHundredths(controller.liveRecordingElapsed()))
+                                .font(.system(size: 29, weight: .semibold, design: .rounded).monospacedDigit())
+                                .foregroundStyle(.white)
+                        }
                     }
                 } else {
                     let _ = controller.playbackSeekTick
-                    TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !controller.isPlaying)) { _ in
+                    if controller.isPlaying {
+                        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: false)) { _ in
+                            Text(RecordingItem.formatTimecodeHundredths(controller.currentPlaybackTime()))
+                                .font(.system(size: 29, weight: .semibold, design: .rounded).monospacedDigit())
+                                .foregroundStyle(.white)
+                        }
+                    } else {
                         Text(RecordingItem.formatTimecodeHundredths(controller.currentPlaybackTime()))
                             .font(.system(size: 29, weight: .semibold, design: .rounded).monospacedDigit())
                             .foregroundStyle(.white)

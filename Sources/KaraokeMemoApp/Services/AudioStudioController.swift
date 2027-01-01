@@ -45,6 +45,111 @@ private final class SampleReferenceQueue: @unchecked Sendable {
     }
 }
 
+private final class RecordingFileWriters: @unchecked Sendable {
+    private let lock = NSLock()
+    private var rawMicFile: AVAudioFile?
+    private var refFile: AVAudioFile?
+
+    func setFiles(rawMic: AVAudioFile?, ref: AVAudioFile?) {
+        lock.lock()
+        rawMicFile = rawMic
+        refFile = ref
+        lock.unlock()
+    }
+
+    func closeAll() {
+        lock.lock()
+        rawMicFile = nil
+        refFile = nil
+        lock.unlock()
+    }
+
+    func writeMic(_ buffer: AVAudioPCMBuffer) {
+        lock.lock()
+        try? rawMicFile?.write(from: buffer)
+        lock.unlock()
+    }
+
+    func writeRef(_ buffer: AVAudioPCMBuffer) {
+        lock.lock()
+        try? refFile?.write(from: buffer)
+        lock.unlock()
+    }
+
+    func truncate(
+        rawURL: URL,
+        refURL: URL?,
+        keepFrames: Int64,
+        monoFormat: AVAudioFormat
+    ) {
+        lock.lock()
+        rawMicFile = nil
+        refFile = nil
+        rawMicFile = Self.rewriteKeepingFrames(url: rawURL, keepFrames: keepFrames, format: monoFormat)
+        if let rURL = refURL {
+            refFile = Self.rewriteKeepingFrames(url: rURL, keepFrames: keepFrames, format: monoFormat)
+        }
+        lock.unlock()
+    }
+
+    private static func rewriteKeepingFrames(
+        url: URL,
+        keepFrames: Int64,
+        format: AVAudioFormat
+    ) -> AVAudioFile? {
+        var kept: [Float] = []
+        if keepFrames > 0, FileManager.default.fileExists(atPath: url.path) {
+            if let src = try? AVAudioFile(forReading: url) {
+                let toKeep = min(keepFrames, src.length)
+                kept.reserveCapacity(Int(toKeep))
+                let chunkSize: AVAudioFrameCount = 65_536
+                if let buf = AVAudioPCMBuffer(pcmFormat: src.processingFormat, frameCapacity: chunkSize) {
+                    var copied: Int64 = 0
+                    while copied < toKeep && src.framePosition < src.length {
+                        let req = AVAudioFrameCount(min(Int64(chunkSize), min(toKeep - copied, src.length - src.framePosition)))
+                        if req == 0 { break }
+                        buf.frameLength = 0
+                        if (try? src.read(into: buf, frameCount: req)) == nil { break }
+                        let got = Int(buf.frameLength)
+                        if got == 0 { break }
+                        if let chData = buf.floatChannelData {
+                            kept.append(contentsOf: UnsafeBufferPointer(start: chData[0], count: got))
+                        }
+                        copied += Int64(got)
+                    }
+                }
+            }
+        }
+
+        try? FileManager.default.removeItem(at: url)
+        guard let outFile = try? AVAudioFile(
+            forWriting: url,
+            settings: format.settings,
+            commonFormat: .pcmFormatFloat32,
+            interleaved: false
+        ) else {
+            return nil
+        }
+
+        if !kept.isEmpty {
+            let chunkSize = 65_536
+            if let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(chunkSize)) {
+                var offset = 0
+                while offset < kept.count {
+                    let count = min(chunkSize, kept.count - offset)
+                    buf.frameLength = AVAudioFrameCount(count)
+                    kept.withUnsafeBufferPointer { src in
+                        buf.floatChannelData![0].update(from: src.baseAddress! + offset, count: count)
+                    }
+                    try? outFile.write(from: buf)
+                    offset += count
+                }
+            }
+        }
+        return outFile
+    }
+}
+
 private final class RecordingTapState: @unchecked Sendable {
     private let lock = NSLock()
     private var _isRecording = false
@@ -111,6 +216,20 @@ private final class RecordingTapState: @unchecked Sendable {
                 _framesInCurrentBar = 0
             }
         }
+        _lastFrameHostTime = CFAbsoluteTimeGetCurrent()
+        lock.unlock()
+    }
+
+    func rewind(toFrame targetFrame: Int64) {
+        lock.lock()
+        let clamped = max(0, min(_capturedFrames, targetFrame))
+        _capturedFrames = clamped
+        let keepBars = Int(clamped / Int64(_framesPerBar))
+        if keepBars < _levels.count {
+            _levels.removeSubrange(keepBars..<_levels.count)
+        }
+        _framesInCurrentBar = Int(clamped % Int64(_framesPerBar))
+        _barPeak = 0
         _lastFrameHostTime = CFAbsoluteTimeGetCurrent()
         lock.unlock()
     }
@@ -258,10 +377,14 @@ final class AudioStudioController: ObservableObject {
     private var monGainMixer: AVAudioMixerNode?
 
     private var currentTakeID: UUID?
-    private var currentRawMicFile: AVAudioFile?
-    private var currentRefFile: AVAudioFile?
+    private var currentRawMicURL: URL?
+    private var currentAlignedRefURL: URL?
+    private var currentMonoFormat: AVAudioFormat?
+    private var currentStereoFormat: AVAudioFormat?
     private var recBackingPlayer: AVAudioPlayerNode?
+    private var recBackingChannels: [[Float]]?
     private var currentTakeSampleRate: Double = AudioBufferUtils.defaultSampleRate
+    private let fileWriters = RecordingFileWriters()
     private let refQueue = SampleReferenceQueue()
     private let tapState = RecordingTapState()
 
@@ -562,8 +685,9 @@ final class AudioStudioController: ObservableObject {
             return
         }
 
+        let rawMicFile: AVAudioFile
         do {
-            currentRawMicFile = try AVAudioFile(forWriting: rawMicURL, settings: monoFormat.settings, commonFormat: .pcmFormatFloat32, interleaved: false)
+            rawMicFile = try AVAudioFile(forWriting: rawMicURL, settings: monoFormat.settings, commonFormat: .pcmFormatFloat32, interleaved: false)
         } catch {
             try? FileManager.default.removeItem(at: folder)
             errorMessage = "Failed to create recording file: \(error.localizedDescription)"
@@ -604,6 +728,7 @@ final class AudioStudioController: ObservableObject {
         let useBacking = settings.playBackingTrackWhileRecording && activeBackingTrack != nil
         var backingPlayer: AVAudioPlayerNode?
         var refFile: AVAudioFile?
+        var loadedBackingChannels: [[Float]]? = nil
 
         if useBacking, let track = activeBackingTrack {
             let trackURL = store.backingTrackURL(for: track)
@@ -620,6 +745,7 @@ final class AudioStudioController: ObservableObject {
                     rightCh.withUnsafeBufferPointer { srcR in
                         backingBuf.floatChannelData![1].update(from: srcR.baseAddress!, count: frameCount)
                     }
+                    loadedBackingChannels = [loaded.channels[0], rightCh]
 
                     let bp = AVAudioPlayerNode()
                     let bgMixer = AVAudioMixerNode()
@@ -661,14 +787,19 @@ final class AudioStudioController: ObservableObject {
             ? "\(activeBackingTrack!.title) — Take \(nextCount)"
             : "Karaoke Take \(nextCount)"
 
-        self.currentRefFile = refFile
+        self.currentRawMicURL = rawMicURL
+        self.currentAlignedRefURL = refFile != nil ? alignedRefURL : nil
+        self.currentMonoFormat = monoFormat
+        self.currentStereoFormat = stereoFormat
         self.recBackingPlayer = backingPlayer
+        self.recBackingChannels = loadedBackingChannels
         self.currentTakeID = takeID
         self.pausedScrubTime = nil
         self.liveBackingActive = backingPlayer != nil
 
-        let rawFile = currentRawMicFile
-        let rFile = currentRefFile
+        let writers = self.fileWriters
+        writers.setFiles(rawMic: rawMicFile, ref: refFile)
+        let hasRefFile = refFile != nil
         let queue = self.refQueue
         let state = self.tapState
         state.configure(sampleRate: sampleRate, barsPerSecond: liveBarsPerSecond)
@@ -695,7 +826,7 @@ final class AudioStudioController: ObservableObject {
                         vDSP_vsma(data[ch], 1, &scale, dst, 1, dst, 1, vDSP_Length(n))
                     }
                 }
-                try? rawFile?.write(from: mBuf)
+                writers.writeMic(mBuf)
                 monoPtr = UnsafePointer(dst)
             } else if chCount > 1 {
                 var tmp = [Float](repeating: 0, count: n)
@@ -709,14 +840,14 @@ final class AudioStudioController: ObservableObject {
                 mixedMono = tmp
             }
 
-            if let rFile = rFile {
+            if hasRefFile {
                 let refChunk = queue.pop(count: n)
                 if let rBuf = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: AVAudioFrameCount(n)) {
                     rBuf.frameLength = AVAudioFrameCount(n)
                     refChunk.withUnsafeBufferPointer { src in
                         rBuf.floatChannelData![0].update(from: src.baseAddress!, count: n)
                     }
-                    try? rFile.write(from: rBuf)
+                    writers.writeRef(rBuf)
                 }
             }
 
@@ -742,9 +873,55 @@ final class AudioStudioController: ObservableObject {
         }
     }
 
+    private func rescheduleRecordingBacking(fromFrame startFrame: Int) {
+        guard let bp = recBackingPlayer,
+              let stereoFormat = currentStereoFormat,
+              let channels = recBackingChannels,
+              channels.count >= 2 else { return }
+
+        bp.stop()
+        refQueue.reset()
+
+        let total = min(channels[0].count, channels[1].count)
+        let clampedStart = max(0, min(total, startFrame))
+        let remaining = total - clampedStart
+        guard remaining > 0,
+              let buf = AVAudioPCMBuffer(pcmFormat: stereoFormat, frameCapacity: AVAudioFrameCount(remaining)) else {
+            return
+        }
+        buf.frameLength = AVAudioFrameCount(remaining)
+        channels[0].withUnsafeBufferPointer { srcL in
+            buf.floatChannelData![0].update(from: srcL.baseAddress! + clampedStart, count: remaining)
+        }
+        channels[1].withUnsafeBufferPointer { srcR in
+            buf.floatChannelData![1].update(from: srcR.baseAddress! + clampedStart, count: remaining)
+        }
+        bp.scheduleBuffer(buf, at: nil)
+    }
+
     func togglePauseRecording() {
         guard isRecording else { return }
         if isRecordingPaused {
+            let currentFrames = tapState.currentFrames()
+            let targetFrames: Int64
+            if let scrub = pausedScrubTime {
+                targetFrames = max(0, min(currentFrames, Int64((scrub * currentTakeSampleRate).rounded())))
+            } else {
+                targetFrames = currentFrames
+            }
+
+            let didRewind = targetFrames < (currentFrames - Int64(currentTakeSampleRate * 0.04))
+            if didRewind, let rawURL = currentRawMicURL, let monoFmt = currentMonoFormat {
+                fileWriters.truncate(
+                    rawURL: rawURL,
+                    refURL: currentAlignedRefURL,
+                    keepFrames: targetFrames,
+                    monoFormat: monoFmt
+                )
+                tapState.rewind(toFrame: targetFrames)
+                rescheduleRecordingBacking(fromFrame: Int(targetFrames))
+            }
+
             pausedScrubTime = nil
             isRecordingPaused = false
             tapState.setRecording(true, paused: false)
@@ -763,11 +940,18 @@ final class AudioStudioController: ObservableObject {
         pausedScrubTime = max(0, min(dur, seconds))
     }
 
+    func scrubPausedRecording(by delta: Double) {
+        guard isRecording && isRecordingPaused else { return }
+        let dur = Double(tapState.currentFrames()) / currentTakeSampleRate
+        let base = pausedScrubTime ?? dur
+        pausedScrubTime = max(0, min(dur, base + delta))
+    }
+
     func stopRecording() {
         guard isRecording, let takeID = currentTakeID else { return }
         let finalDuration = max(0.1, Double(tapState.currentFrames()) / currentTakeSampleRate)
         let capturedLevels = tapState.levelsSnapshot()
-        let hadRef = currentRefFile != nil
+        let hadRef = currentAlignedRefURL != nil
         let usedBacking = (settings.playBackingTrackWhileRecording ? activeBackingTrack : nil)
         let takeSettings = settings
         let title = activeRecordingTitle
@@ -814,9 +998,13 @@ final class AudioStudioController: ObservableObject {
             engine.stop()
         }
         recordEngine = nil
-        currentRawMicFile = nil
-        currentRefFile = nil
+        fileWriters.closeAll()
+        currentRawMicURL = nil
+        currentAlignedRefURL = nil
+        currentMonoFormat = nil
+        currentStereoFormat = nil
         recBackingPlayer = nil
+        recBackingChannels = nil
         monEQ = nil
         monCompressor = nil
         monReverb = nil
